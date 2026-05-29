@@ -30,6 +30,7 @@ dist/
 *.egg-info/
 .eggs/
 
-*geometry_report*
 *zip
 TODO.md
+*MAC*
+*report*
