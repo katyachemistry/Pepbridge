@@ -157,17 +157,64 @@ if __name__ == '__main__':
         '--SAMPLEDIR',
         type=str,
         required=True,
-        help='Directory holding inference_pepbridge.py output (per-seed subdirs of .pt files).',
+        help=(
+            'Inference output directory. Either a seed folder containing *.pt files '
+            '(e.g. outputs/.../123123 from inference_pepbridge.py) or a run root '
+            'with legacy Sample1/ subdirs.'
+        ),
+    )
+    args.add_argument(
+        '--subdir',
+        type=str,
+        default=None,
+        help='Subfolder under SAMPLEDIR with .pt files (default: auto-detect).',
     )
     parser = args.parse_args()
-    SAMPLE_DIR = parser.SAMPLEDIR
+    sample_root = os.path.abspath(parser.SAMPLEDIR)
 
-    save_dir_name_list = ['Sample1']
-    
-    for save_dir_name in save_dir_name_list:
-        output_numb = save_dir_name
-        names = [n.split('.')[0] for n in os.listdir(os.path.join(SAMPLE_DIR, save_dir_name))]
+    def _pt_names(directory):
+        return sorted(
+            f[:-3] for f in os.listdir(directory)
+            if f.endswith('.pt') and os.path.isfile(os.path.join(directory, f))
+        )
+
+    def _resolve_sample_sources(root, subdir=None):
+        if subdir:
+            path = os.path.join(root, subdir)
+            if not os.path.isdir(path):
+                raise FileNotFoundError(f'--subdir not found: {path}')
+            return [(path, subdir)]
+
+        if _pt_names(root):
+            label = os.path.basename(root.rstrip(os.sep)) or 'samples'
+            return [(root, label)]
+
+        sources = []
+        for entry in sorted(os.listdir(root)):
+            path = os.path.join(root, entry)
+            if os.path.isdir(path) and _pt_names(path):
+                sources.append((path, entry))
+        if sources:
+            return sources
+
+        legacy = os.path.join(root, 'Sample1')
+        if os.path.isdir(legacy) and _pt_names(legacy):
+            return [(legacy, 'Sample1')]
+
+        raise FileNotFoundError(
+            f'No .pt samples found under {root}. '
+            'Point --SAMPLEDIR at a seed folder (e.g. .../123123) or a run root '
+            'that contains seed subdirectories with *.pt files.'
+        )
+
+    for sample_dir, output_label in _resolve_sample_sources(sample_root, parser.subdir):
+        names = _pt_names(sample_dir)
+        print(f'Reconstructing {len(names)} complexes from {sample_dir} -> pdbs_{output_label}/')
         for name in tqdm(names):
-            sample = torch.load(os.path.join(SAMPLE_DIR,save_dir_name,f'{name}.pt'))
-            os.makedirs(os.path.join(SAMPLE_DIR,f'pdbs_{output_numb}',name),exist_ok=True)
-            save_samples_surf(sample,os.path.join(SAMPLE_DIR,f'pdbs_{output_numb}',name))
+            sample = torch.load(
+                os.path.join(sample_dir, f'{name}.pt'),
+                map_location='cpu',
+            )
+            out_dir = os.path.join(sample_root, f'pdbs_{output_label}', name)
+            os.makedirs(out_dir, exist_ok=True)
+            save_samples_surf(sample, out_dir)

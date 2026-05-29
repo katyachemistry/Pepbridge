@@ -23,7 +23,13 @@ from data import bridge_diffuser
 from data import torus_diffuser
 from data import seq_diffuser
 
-from models_con.torsion import get_torsion_angle, torsions_mask
+from models_con.torsion import (
+    get_torsion_angle,
+    torsions_mask,
+    full_atom_reconstruction,
+    get_heavyatom_mask,
+)
+
 import models_con.torus as torus
 
 from copy import deepcopy
@@ -212,6 +218,175 @@ class DiffusionModel(nn.Module):
     
     def seq_to_simplex(self,seqs):
         return clampped_one_hot(seqs, self.K).float() * self.k * 2 - self.k # (B,L,K)
+    
+    def _violation_energy(
+        self,
+        rotmats,
+        trans,
+        angles,
+        seqs,
+        gen_mask,
+        w_bond=1.0,
+        w_ca=0.2,
+        w_clash=0.02,
+        d_cn=1.33,
+        d_caca=3.80,
+        d_clash=2.0,
+    ):
+        """
+        Training-free stereochemical violation energy
+
+        rotmats: (B, L, 3, 3)
+        trans:   (B, L, 3)
+        angles:  (B, L, 5)
+        seqs:    (B, L)
+        gen_mask:(B, L), True for generated peptide residues
+        """
+
+        pos14, _, _ = full_atom_reconstruction(
+            R_bb=rotmats,
+            t_bb=trans,
+            angles=angles,
+            aa=seqs,
+        )
+
+        # Atom14 convention in this repo:
+        # 0=N, 1=CA, 2=C, 3=O
+        N = pos14[:, :, 0]
+        CA = pos14[:, :, 1]
+        C = pos14[:, :, 2]
+
+        pair_mask = gen_mask[:, :-1] & gen_mask[:, 1:]
+        pair_mask_f = pair_mask.float()
+
+        # C_i -- N_{i+1} peptide bond length
+        cn_dist = torch.linalg.norm(C[:, :-1] - N[:, 1:], dim=-1)
+        e_bond = ((cn_dist - d_cn) ** 2 * pair_mask_f).sum()
+        e_bond = e_bond / pair_mask_f.sum().clamp_min(1.0)
+
+        # CA_i -- CA_{i+1} spacing
+        caca_dist = torch.linalg.norm(CA[:, :-1] - CA[:, 1:], dim=-1)
+        e_ca = ((caca_dist - d_caca) ** 2 * pair_mask_f).sum()
+        e_ca = e_ca / pair_mask_f.sum().clamp_min(1.0)
+
+        
+        # Intra-peptide heavy-atom clashes.
+        # Include adjacent residues, because adjacent frames may collapse.
+        # Exclude same-residue atoms because local residue geometry contains normal covalent bonds.
+        # Exclude the canonical peptide bond C_i -- N_{i+1}; it is handled by E_bond.
+
+        atom_mask = get_heavyatom_mask(seqs)[:, :, :14].bool()
+        atom_mask = atom_mask & gen_mask[:, :, None]
+
+        B, L, A, _ = pos14.shape
+        coords = pos14.reshape(B, L * A, 3)
+        valid = atom_mask.reshape(B, L * A)
+
+        dist = torch.cdist(coords, coords)
+
+        res_ids = torch.arange(L, device=pos14.device).repeat_interleave(A)
+        atom_ids = torch.arange(A, device=pos14.device).repeat(L)
+
+        res_i = res_ids[:, None]
+        res_j = res_ids[None, :]
+        atom_i = atom_ids[:, None]
+        atom_j = atom_ids[None, :]
+
+        res_sep = torch.abs(res_i - res_j)
+
+        valid_pair = valid[:, :, None] & valid[:, None, :]
+
+        # Exclude same residue: local bonds/angles are template-defined and should not be penalized.
+        not_same_residue = res_sep > 0
+
+        # Use only upper triangle to avoid double counting and self pairs.
+        upper_triangle = torch.triu(
+            torch.ones((L * A, L * A), device=pos14.device, dtype=torch.bool),
+            diagonal=1,
+        )
+
+        # Atom14 convention: 0=N, 1=CA, 2=C, 3=O
+        # Exclude peptide bond C_i -- N_{i+1}
+        peptide_bond_forward = (res_j == res_i + 1) & (atom_i == 2) & (atom_j == 0)
+        peptide_bond_backward = (res_i == res_j + 1) & (atom_i == 0) & (atom_j == 2)
+        peptide_bond_pair = peptide_bond_forward | peptide_bond_backward
+
+        clash_mask_2d = not_same_residue & upper_triangle & (~peptide_bond_pair)
+        clash_mask = valid_pair & clash_mask_2d[None, :, :]
+
+
+        clash = torch.relu(d_clash - dist) ** 2
+        e_clash = (clash * clash_mask.float()).sum()
+        e_clash = e_clash / clash_mask.float().sum().clamp_min(1.0)
+
+        e_total = w_bond * e_bond + w_ca * e_ca + w_clash * e_clash
+
+        stats = {
+            "viol_bond": e_bond.detach(),
+            "viol_ca": e_ca.detach(),
+            "viol_clash": e_clash.detach(),
+            "viol_total": e_total.detach(),
+        }
+
+        return e_total, stats
+
+
+    def _guide_pred_trans_x0(
+        self,
+        pred_rotmats_1,
+        pred_trans_1_c,
+        pred_angles_1,
+        pred_seqs_1,
+        gen_mask,
+        guide_scale=0.05,
+        max_step=0.25,
+        w_bond=1.0,
+        w_ca=0.2,
+        w_clash=0.02,
+        d_cn=1.33,
+        d_caca=3.80,
+        d_clash=2.0,
+    ):
+        """
+        Option A: guide the predicted clean x0 translation.
+        We do not update model weights. We only nudge pred_trans_1_c.
+        """
+
+        with torch.enable_grad():
+            trans_var = pred_trans_1_c.detach().clone().requires_grad_(True)
+
+            e_viol, stats = self._violation_energy(
+                rotmats=pred_rotmats_1.detach(),
+                trans=trans_var,
+                angles=pred_angles_1.detach(),
+                seqs=pred_seqs_1.detach(),
+                gen_mask=gen_mask,
+                w_bond=w_bond,
+                w_ca=w_ca,
+                w_clash=w_clash,
+                d_cn=d_cn,
+                d_caca=d_caca,
+                d_clash=d_clash,
+            )
+
+            grad = torch.autograd.grad(e_viol, trans_var, create_graph=False)[0]
+            grad = torch.nan_to_num(grad)
+            grad = grad * gen_mask[:, :, None].float()
+
+            step = guide_scale * grad
+
+            # Clip per-residue movement so guidance does not explode.
+            step_norm = torch.linalg.norm(step, dim=-1, keepdim=True).clamp_min(1e-8)
+            step = step * torch.clamp(max_step / step_norm, max=1.0)
+
+            guided_trans = trans_var - step
+            guided_trans = torch.where(
+                gen_mask[:, :, None],
+                guided_trans,
+                pred_trans_1_c,
+            )
+
+        return guided_trans.detach(), stats
     
     def forward(self, batch):
         
@@ -471,8 +646,24 @@ class DiffusionModel(nn.Module):
         } 
     
     @torch.no_grad()
-    def sample(self, batch, num_steps = 100, sample_surf=True, sample_bb=True, sample_ang=True, sample_seq=True):
-
+    def sample(
+        self,
+        batch,
+        num_steps=100,
+        sample_surf=True,
+        sample_bb=True,
+        sample_ang=True,
+        sample_seq=True,
+        viol_guidance=False,
+        viol_start=0.5,
+        viol_scale=0.05,
+        w_bond=1.0,
+        w_ca=0.2,
+        w_clash=0.02,
+        d_cn=1.33,
+        d_caca=3.80,
+        d_clash=2.0,
+    ):
         num_batch, num_res = batch['aa'].shape
         batch_shape = batch['aa'].shape
         gen_mask, res_mask = batch['generate_mask'], batch['res_mask']
@@ -613,6 +804,33 @@ class DiffusionModel(nn.Module):
 
             surf_to_save = denoised_surf if (self._diffuse_surface and sample_surf) else pred_surf_1
 
+            if viol_guidance and sample_bb and (float(t_1) <= viol_start):
+                pred_trans_1_c, viol_stats = self._guide_pred_trans_x0(
+                    pred_rotmats_1=pred_rotmats_1,
+                    pred_trans_1_c=pred_trans_1_c,
+                    pred_angles_1=pred_angles_1,
+                    pred_seqs_1=pred_seqs_1,
+                    gen_mask=batch["generate_mask"],
+                    guide_scale=viol_scale,
+                    w_bond=w_bond,
+                    w_ca=w_ca,
+                    w_clash=w_clash,
+                    d_cn=d_cn,
+                    d_caca=d_caca,
+                    d_clash=d_clash,
+                )
+
+                # IMPORTANT:
+                # The reverse translation step uses pred_trans_score, not pred_trans_1_c directly.
+                # So after changing pred_trans_1_c, recompute the translation score.
+                pred_trans_score = self._r3_diffuser.calc_trans_score(
+                    init_rigids.get_trans(),
+                    pred_trans_1_c,
+                    t_batch[:, None, None],
+                )
+            else:
+                viol_stats = None
+
             clean_traj.append({'rotmats':pred_rotmats_1.cpu(),'trans':pred_trans_1_c.cpu(),'angles':pred_angles_1.cpu(),'seqs':pred_seqs_1.cpu(),'seqs_simplex':pred_seqs_1_simplex.cpu(),
                                'surfs': surf_to_save.cpu(), 'rotmats_1':rotmats_1.cpu(),'trans_1':trans_1_c.cpu(),'angles_1':angles_1.cpu(),'seqs_1':seqs_1.cpu(), 'surf_1':
                                 surf_1.cpu()})
@@ -718,6 +936,21 @@ class DiffusionModel(nn.Module):
             pred_surf_1 = surf_1.detach().clone()
 
         surf_to_save = denoised_surf if (self._diffuse_surface and sample_surf) else pred_surf_1
+        if viol_guidance and sample_bb:
+            pred_trans_1_c, viol_stats = self._guide_pred_trans_x0(
+                pred_rotmats_1=pred_rotmats_1,
+                pred_trans_1_c=pred_trans_1_c,
+                pred_angles_1=pred_angles_1,
+                pred_seqs_1=pred_seqs_1,
+                gen_mask=batch["generate_mask"],
+                guide_scale=viol_scale,
+                w_bond=w_bond,
+                w_ca=w_ca,
+                w_clash=w_clash,
+                d_cn=d_cn,
+                d_caca=d_caca,
+                d_clash=d_clash,
+            )
         clean_traj.append({'rotmats':pred_rotmats_1.cpu(),'trans':pred_trans_1_c.cpu(),'angles':pred_angles_1.cpu(),'seqs':pred_seqs_1.cpu(),'seqs_simplex':pred_seqs_1_simplex.cpu(), 'surf': surf_to_save.cpu(),
                                 'rotmats_1':rotmats_1.cpu(),'trans_1':trans_1_c.cpu(),'angles_1':angles_1.cpu(),'seqs_1':seqs_1.cpu(), 'surf_1': surf_1.cpu()
                            })

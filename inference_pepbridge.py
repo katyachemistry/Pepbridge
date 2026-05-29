@@ -23,7 +23,6 @@ from pepbridge.utils.misc import seed_all
 from models_con.torsion import full_atom_reconstruction, get_heavyatom_mask
 from models_con.diffusion_model import DiffusionModel
 collate_fn = PaddingCollate(eight=False)
-import argparse
 from math import ceil
 from datetime import datetime
 
@@ -31,25 +30,66 @@ from datetime import datetime
 # Repo root is the directory holding this file; data/output dirs are user-supplied.
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get('PEPBRIDGE_DATA', os.path.join(BASE_DIR, 'data'))
+DEFAULT_CKPT = os.path.join(BASE_DIR, 'pepbridge_data', 'train_model1.pt')
+
+
+def _parse_bool(s):
+    if isinstance(s, bool):
+        return s
+    if s.lower() in {'1', 'true', 'yes', 'y', 't'}:
+        return True
+    if s.lower() in {'0', 'false', 'no', 'n', 'f'}:
+        return False
+    raise argparse.ArgumentTypeError(f'Expected a boolean string, got {s!r}')
+
+
+def _build_parser():
+    p = argparse.ArgumentParser(description='PepBridge inference (val set, multi-seed).')
+    p.add_argument('--config', type=str, default=os.path.join(BASE_DIR, 'configs', 'learn_surf_angle.yaml'))
+    p.add_argument('--device', type=str, default='cuda:0')
+    p.add_argument('--ckpt', type=str, default=DEFAULT_CKPT,
+                   help=f'Checkpoint .pt (default: {DEFAULT_CKPT}).')
+    p.add_argument('--tag', type=str, default='surf_on',
+                   help='Run label used in the output directory name.')
+    p.add_argument('--output', type=str, default=os.path.join(BASE_DIR, 'outputs'))
+    p.add_argument('--num_steps', type=int, default=1000)
+    p.add_argument('--num_samples', type=int, default=4)
+    p.add_argument('--mini_batch_size', type=int, default=10)
+    p.add_argument("--viol_guidance", type=_parse_bool, default=True)
+    p.add_argument("--viol_start", type=float, default=0.5)
+    p.add_argument("--viol_scale", type=float, default=0.05)
+    p.add_argument("--w_bond", type=float, default=1.0,
+                   help="Weight for C-N peptide bond length violation energy.")
+    p.add_argument("--w_ca", type=float, default=0.2,
+                   help="Weight for CA-CA spacing violation energy.")
+    p.add_argument("--w_clash", type=float, default=0.02,
+                   help="Weight for non-adjacent heavy-atom clash energy.")
+    p.add_argument("--d_cn", type=float, default=1.33,
+                   help="Target C_i -- N_{i+1} bond length (Angstrom).")
+    p.add_argument("--d_caca", type=float, default=3.80,
+                   help="Target CA_i -- CA_{i+1} distance (Angstrom).")
+    p.add_argument("--d_clash", type=float, default=2.0,
+                   help="Minimum allowed non-adjacent heavy-atom distance (Angstrom).")
+    for name, label in [
+        ('sample_surf', 'surface bridge diffusion'),
+        ('sample_bb', 'backbone (trans + rot)'),
+        ('sample_ang', 'torsion angles'),
+        ('sample_seq', 'sequence'),
+    ]:
+        p.add_argument(
+            f'--{name}',
+            type=_parse_bool,
+            nargs='?',
+            const=True,
+            default=True,
+            help=f'Enable {label} (default: on). Pass false to disable.',
+        )
+    return p
 
 
 if __name__ == '__main__':
 
-    args = argparse.ArgumentParser()
-    args.add_argument('--config', type=str, default=f'{BASE_DIR}/configs/learn_surf_angle.yaml')
-    args.add_argument('--device', type=str, default='cuda:0')
-    args.add_argument('--ckpt', type=str, required=True,
-                      help='Path to the .pt checkpoint to load.')
-    args.add_argument('--tag', type=str, default='inference')
-    args.add_argument('--output', type=str, default=os.path.join(BASE_DIR, 'outputs'))
-    args.add_argument('--num_steps', type=int, default=1000)
-    args.add_argument('--num_samples', type=int, default=4)
-    args.add_argument('--mini_batch_size', type=int, default=10)
-    args.add_argument('--sample_surf', type=bool, default=False)
-    args.add_argument('--sample_bb', type=bool, default=True)
-    args.add_argument('--sample_ang', type=bool, default=True)
-    args.add_argument('--sample_seq', type=bool, default=True)
-    parser = args.parse_args()
+    parser = _build_parser().parse_args()
 
     # seed
     config, cfg_name = load_config(parser.config)
@@ -68,7 +108,13 @@ if __name__ == '__main__':
         model.load_state_dict(process_dic(ckpt['model']))
         model.eval()
 
-        save_name = os.path.dirname(parser.ckpt).split('/')[-2]
+        ckpt_dir_parts = [p for p in os.path.dirname(os.path.normpath(parser.ckpt)).split(os.sep) if p]
+        if len(ckpt_dir_parts) >= 2:
+            save_name = ckpt_dir_parts[-2]
+        elif ckpt_dir_parts:
+            save_name = ckpt_dir_parts[-1]
+        else:
+            save_name = os.path.splitext(os.path.basename(parser.ckpt))[0]
         save_name = f'{process_time}_{save_name}_{parser.tag}'
         save_dir = f'{parser.output}/{save_name}/{seed}'
         os.makedirs(save_dir, exist_ok=True)
@@ -119,12 +165,23 @@ if __name__ == '__main__':
             
                 with torch.no_grad():
                     loss, loss_dict = model(batch)
-                    traj_1 = model.sample(batch,
-                                        num_steps=parser.num_steps,
-                                        sample_surf=parser.sample_surf,
-                                        sample_bb=parser.sample_bb,
-                                        sample_ang=parser.sample_ang,
-                                        sample_seq=parser.sample_seq)
+                    traj_1 = model.sample(
+                        batch,
+                        num_steps=parser.num_steps,
+                        sample_surf=parser.sample_surf,
+                        sample_bb=parser.sample_bb,
+                        sample_ang=parser.sample_ang,
+                        sample_seq=parser.sample_seq,
+                        viol_guidance=parser.viol_guidance,
+                        viol_start=parser.viol_start,
+                        viol_scale=parser.viol_scale,
+                        w_bond=parser.w_bond,
+                        w_ca=parser.w_ca,
+                        w_clash=parser.w_clash,
+                        d_cn=parser.d_cn,
+                        d_caca=parser.d_caca,
+                        d_clash=parser.d_clash,
+                    )
 
                     mask = batch['generate_mask']
                     mask_sum = mask.sum().cpu().item()
